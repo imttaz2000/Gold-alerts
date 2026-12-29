@@ -10,15 +10,16 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 
 # ---------------- settings you can change ----------------
-TIMEFRAME = "1h"      # "15min", "1h" or "4h"
+TIMEFRAMES = ["5min", "15min", "1h"]   # any of "5min", "15min", "1h", "4h"
 ENGINES = "both"      # "both", "salar" (EMA cross) or "probability"
 SYMBOL = "XAU/USD"
 # ---------------------------------------------------------
 
-SECONDS = {"15min": 900, "1h": 3600, "4h": 14400, "1day": 86400}
-HIGHER = {"15min": "1h", "1h": "4h", "4h": "1day"}
+SECONDS = {"5min": 300, "15min": 900, "1h": 3600, "4h": 14400, "1day": 86400}
+HIGHER = {"5min": "15min", "15min": "1h", "1h": "4h", "4h": "1day"}
 # fast, slow, trend, rsi, atr, min score, stop multiplier (the script's "Auto" presets)
-PRESETS = {"15min": (9, 21, 55, 13, 14, 5, 1.5),    # Default
+PRESETS = {"5min":  (5, 13, 34, 8, 10, 4, 0.8),    # Scalping
+           "15min": (9, 21, 55, 13, 14, 5, 1.5),    # Default
            "1h":    (9, 21, 55, 13, 14, 5, 1.5),    # Default
            "4h":    (8, 18, 50, 11, 12, 3, 1.2)}    # Aggressive
 STATE_FILE = "state.json"
@@ -103,9 +104,9 @@ def fetch(interval, size):
     return bars
 
 
-def salar_events(bars):
+def salar_events(bars, timeframe):
     """EMA-cross engine with stop loss, take profit and trailing stop."""
-    fast_n, slow_n, trend_n, rsi_n, atr_n, min_score, sl_mult = PRESETS[TIMEFRAME]
+    fast_n, slow_n, trend_n, rsi_n, atr_n, min_score, sl_mult = PRESETS[timeframe]
     t, o, h, l, c = map(list, zip(*bars))
     fast, slow, trend = ema(c, fast_n), ema(c, slow_n), ema(c, trend_n)
     rs, at = rsi(c, rsi_n), atr(h, l, c, atr_n)
@@ -228,32 +229,51 @@ def send(text):
     urllib.request.urlopen(url, data=body, timeout=30).read()
 
 
-def main():
-    bars = fetch(TIMEFRAME, 1500)
-    events = []
-    if ENGINES in ("both", "salar"):
-        events += salar_events(bars)
-    if ENGINES in ("both", "probability"):
-        events += probability_events(bars, fetch(HIGHER[TIMEFRAME], 1500))
-    events.sort(key=lambda e: e[0])
+def get_bars(interval, cache):
+    """Download candles only when a new one could have closed (saves API credits)."""
+    bucket = int(datetime.now(timezone.utc).timestamp() // min(SECONDS[interval], 3600))
+    saved = cache.get(interval)
+    if not saved or saved["bucket"] != bucket:
+        rows = [[b[0].isoformat(), *b[1:]] for b in fetch(interval, 1500)]
+        cache[interval] = saved = {"bucket": bucket, "rows": rows}
+    return [(datetime.fromisoformat(r[0]), *r[1:]) for r in saved["rows"]]
 
-    newest = bars[-1][0]
+
+def main():
     try:
         with open(STATE_FILE) as f:
-            seen = datetime.fromisoformat(json.load(f)["seen"])
-    except (OSError, ValueError, KeyError):
-        seen = None
+            state = json.load(f)
+    except (OSError, ValueError):
+        state = {}
+    seen = state.get("seen")
+    seen = seen if isinstance(seen, dict) else {}
+    cache = state.get("cache", {})
 
-    if seen is None:
-        send(f"✅ Gold alerts are running on {TIMEFRAME}. You'll hear from me at the next signal.")
-    else:
-        for when, text in events:
-            if when > seen:
-                closed = when + timedelta(seconds=SECONDS[TIMEFRAME])
-                send(f"XAU/USD {TIMEFRAME}\n{text}\nCandle closed {closed:%d %b %H:%M} UTC")
+    messages, started = [], []
+    for tf in TIMEFRAMES:
+        bars = get_bars(tf, cache)
+        events = []
+        if ENGINES in ("both", "salar"):
+            events += salar_events(bars, tf)
+        if ENGINES in ("both", "probability"):
+            events += probability_events(bars, get_bars(HIGHER[tf], cache))
+        if tf not in seen:
+            started.append(tf)
+        else:
+            last = datetime.fromisoformat(seen[tf])
+            for when, text in events:
+                if when > last:
+                    closed = when + timedelta(seconds=SECONDS[tf])
+                    messages.append((closed, f"XAU/USD {tf}\n{text}\nCandle closed {closed:%d %b %H:%M} UTC"))
+        seen[tf] = bars[-1][0].isoformat()
+
+    if started:
+        send(f"✅ Gold alerts are running on {', '.join(started)}.")
+    for _, text in sorted(messages, key=lambda m: m[0]):
+        send(text)
 
     with open(STATE_FILE, "w") as f:
-        json.dump({"seen": newest.isoformat()}, f)
+        json.dump({"seen": seen, "cache": cache}, f)
 
 
 if __name__ == "__main__":
